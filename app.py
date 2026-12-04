@@ -1,351 +1,437 @@
-import json
-import os
-from datetime import datetime
-import numpy as np
-import pandas as pd
 import streamlit as st
 import yfinance as yf
+import pandas as pd
+import numpy as np
 
-st.set_page_config(page_title="Hybrid 70/30 Dashboard", layout="wide")
+st.set_page_config(page_title="Hybrid 70/30 Dashboard", page_icon="📊", layout="centered")
 
-MOM_TICKERS = ["SPY", "EFA", "GLD", "TLT"]
-QV_TICKERS = ["QUAL", "VLUE"]
-BENCHMARK_TICKER = "SHY"
-ALL_TICKERS = MOM_TICKERS + QV_TICKERS + [BENCHMARK_TICKER]
-STATE_FILE = "portfolio_state.json"
+st.markdown(
+    """
+    <style>
+    .stApp {
+        direction: rtl;
+        text-align: right;
+    }
+    .guide-card {
+        background-color: #f8f9fa;
+        border-right: 4px solid #2b6cb0;
+        border-radius: 8px;
+        padding: 14px 16px;
+        margin-bottom: 12px;
+        color: #1a202c;
+        line-height: 1.7;
+    }
+    .guide-card-qv {
+        border-right-color: #2f855a;
+    }
+    .guide-card-rule {
+        border-right-color: #b7791f;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-DEFAULT_STATE = {
-    "cash_usd": 0.0,
-    "actual_shares": {t: 0.0 for t in ALL_TICKERS},
-    "mom_scheme": "equal_4w",
-    "rebalance_threshold_pct": 5.0,
-}
+st.title("📊 لوحة الإشارة الشهرية")
+st.caption("نظام Hybrid_70Mom_30QV (70% زخم شهري + 30% جودة وقيمة سنوي)")
+
+# ---------------------------------------------------------------------------
+# الثوابت
+# ---------------------------------------------------------------------------
+RISKY = ["SPY", "EFA", "GLD", "TLT"]
+SAFE = "SHY"
+QV = ["QUAL", "VLUE"]
+MOM_TICKERS = RISKY + [SAFE]
+ALL_TICKERS = MOM_TICKERS + QV
+
+MOM_SHARE = 0.70   # حصة جيب الزخم
+QV_EACH = 0.15     # حصة كل صندوق في جيب الجودة والقيمة
+LOOKBACKS = {"1M": 21, "3M": 63, "6M": 126, "12M": 252}
 
 
-def load_state() -> dict:
-    if os.path.exists(STATE_FILE):
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            merged = {
-                "cash_usd": float(data.get("cash_usd", 0.0)),
-                "actual_shares": {
-                    t: float(data.get("actual_shares", {}).get(t, 0.0))
-                    for t in ALL_TICKERS
-                },
-                "mom_scheme": data.get("mom_scheme", "equal_4w"),
-                "rebalance_threshold_pct": float(
-                    data.get("rebalance_threshold_pct", 5.0)
-                ),
-            }
-            return merged
-        except Exception:
-            pass
-    return json.loads(json.dumps(DEFAULT_STATE))
+def show_df(data):
+    """عرض الجدول بعرض كامل، متوافق مع إصدارات Streamlit القديمة والجديدة."""
+    try:
+        st.dataframe(data, width="stretch", hide_index=True)
+    except Exception:
+        st.dataframe(data, use_container_width=True, hide_index=True)
 
 
-def save_state(state: dict) -> None:
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
-        json.dump(state, f, indent=2, ensure_ascii=False)
-
-
-@st.cache_data(ttl=900, show_spinner=False)
-def fetch_daily_close(tickers: list[str], period: str = "2y") -> pd.DataFrame:
+# ---------------------------------------------------------------------------
+# 1. سحب البيانات
+# ---------------------------------------------------------------------------
+@st.cache_data(ttl=3600)
+def fetch_data(tickers):
     raw = yf.download(
-        tickers=tickers,
-        period=period,
+        list(tickers),
+        period="3y",
         interval="1d",
+        group_by="ticker",
         auto_adjust=True,
         progress=False,
         threads=True,
     )
-    if raw is None or raw.empty:
-        return pd.DataFrame()
+    close_dict = {}
+    for t in tickers:
+        s = raw[t]["Close"].dropna().copy()
+        if s.index.tz is not None:
+            s.index = s.index.tz_localize(None)
+        close_dict[t] = s
+    return pd.DataFrame(close_dict).dropna().sort_index()
 
-    if isinstance(raw.columns, pd.MultiIndex):
-        if "Close" in raw.columns.get_level_values(0):
-            close = raw["Close"].copy()
-        else:
-            close = raw.xs("Close", axis=1, level=-1).copy()
+
+try:
+    close_df = fetch_data(tuple(ALL_TICKERS))
+except Exception as e:
+    st.error(f"تعذّر سحب البيانات من Yahoo Finance: {e}")
+    st.stop()
+
+if close_df.empty:
+    st.error("البيانات فارغة. جرّبي لاحقاً.")
+    st.stop()
+
+# ---------------------------------------------------------------------------
+# 2. تاريخ الإشارة = آخر إغلاق لشهر مكتمل (بتوقيت نيويورك)
+# ---------------------------------------------------------------------------
+ny_now = pd.Timestamp.now(tz="America/New_York").tz_localize(None)
+month_start = ny_now.to_period("M").start_time
+signal_df = close_df[close_df.index < month_start]
+
+if len(signal_df) <= max(LOOKBACKS.values()):
+    st.error("لا توجد بيانات تاريخية كافية لحساب الزخم.")
+    st.stop()
+
+signal_date = signal_df.index[-1]
+p_signal = signal_df.iloc[-1]
+
+price_date = close_df.index[-1]
+p_now = close_df.iloc[-1]
+
+expected_month = (month_start - pd.Timedelta(days=1)).to_period("M")
+if signal_date.to_period("M") != expected_month:
+    st.warning(
+        f"آخر بيانات متاحة قبل بداية الشهر هي {signal_date:%Y-%m-%d}، "
+        f"وليست من شهر {expected_month}. البيانات قد تكون ناقصة، لا تنفّذي قبل التأكد."
+    )
+
+# ---------------------------------------------------------------------------
+# 3. الإعدادات
+# ---------------------------------------------------------------------------
+with st.sidebar:
+    st.header("⚙️ الإعدادات")
+    method = st.radio(
+        "طريقة حساب الزخم",
+        ["متوسط بسيط (الأصلي)", "متوسط سنوي موزون (13612W)"],
+        help=(
+            "المتوسط البسيط: عائد 12 شهر يسيطر لأن رقمه أكبر.\n\n"
+            "الموزون: (12×شهر + 4×3 أشهر + 2×6 أشهر + 1×سنة) ÷ 4، "
+            "يحوّل كل فترة لعائد سنوي فتتساوى في التأثير، ويعطي المدى القصير وزناً أكبر."
+        ),
+    )
+    fractional = st.checkbox("الوسيط يدعم الأسهم الكسرية", value=True)
+    threshold_pct = st.number_input(
+        "تجاهل الفروقات الأقل من (% من المحفظة)",
+        min_value=0.0,
+        max_value=50.0,
+        value=5.0,
+        step=0.5,
+        format="%.1f",
+    )
+    commission = st.number_input(
+        "عمولة الأمر الواحد عند الوسيط ($)",
+        min_value=0.0,
+        value=0.0,
+        step=0.5,
+        format="%.2f",
+    )
+
+weighted = method.startswith("متوسط سنوي")
+
+# ---------------------------------------------------------------------------
+# 4. حساب الزخم على تاريخ الإشارة
+# ---------------------------------------------------------------------------
+scores = {}
+mom_rows = []
+for t in MOM_TICKERS:
+    s = signal_df[t]
+    r = {k: float(s.iloc[-1] / s.iloc[-1 - lb] - 1.0) for k, lb in LOOKBACKS.items()}
+    if weighted:
+        score = (12 * r["1M"] + 4 * r["3M"] + 2 * r["6M"] + 1 * r["12M"]) / 4.0
     else:
-        close = raw.to_frame(name=tickers[0]) if isinstance(raw, pd.Series) else raw.copy()
+        score = float(np.mean(list(r.values())))
+    scores[t] = score
+    mom_rows.append(
+        {
+            "Ticker": t,
+            "Signal_Price$": float(p_signal[t]),
+            "1M%": r["1M"] * 100,
+            "3M%": r["3M"] * 100,
+            "6M%": r["6M"] * 100,
+            "12M%": r["12M"] * 100,
+            "Score%": score * 100,
+        }
+    )
 
-    close.index = pd.to_datetime(close.index)
-    if getattr(close.index, "tz", None) is not None:
-        close.index = close.index.tz_localize(None)
-    close = close.sort_index().ffill().dropna(how="all")
-    return close
+shy_score = scores[SAFE]
+top2 = sorted(RISKY, key=lambda t: scores[t], reverse=True)[:2]
 
+mom_weights = {t: 0.0 for t in MOM_TICKERS}
+for t in top2:
+    if scores[t] > shy_score:
+        mom_weights[t] += 0.5
+    else:
+        mom_weights[SAFE] += 0.5
 
-def compute_momentum_table(signal_df: pd.DataFrame, scheme: str) -> pd.DataFrame:
-    rows = []
-    if len(signal_df) < 252:
-        return pd.DataFrame()
+mom_df = pd.DataFrame(mom_rows)
+mom_df["vs_SHY"] = mom_df.apply(
+    lambda r: "BENCHMARK" if r["Ticker"] == SAFE else ("PASS" if r["Score%"] / 100 > shy_score else "FAIL"),
+    axis=1,
+)
+mom_df["Weight_in_Mom%"] = mom_df["Ticker"].map(lambda t: mom_weights[t] * 100)
+mom_df = mom_df.sort_values("Score%", ascending=False).reset_index(drop=True)
 
-    last_idx = len(signal_df) - 1
-    for t in MOM_TICKERS + [BENCHMARK_TICKER]:
-        if t not in signal_df.columns:
-            continue
-        series = signal_df[t].dropna()
-        if len(series) < 252:
-            continue
-        p_ref = float(series.iloc[-1])
+st.success(f"تاريخ الإشارة (آخر إغلاق لشهر مكتمل): {signal_date:%Y-%m-%d}")
+st.caption(
+    f"أسعار التنفيذ من: {price_date:%Y-%m-%d}. أثناء ساعات السوق الأمريكي "
+    "قد يكون هذا سعراً لحظياً وليس إغلاقاً، فطابقيه مع سعر الوسيط قبل التنفيذ."
+)
 
-        def pct_lookback(days: int) -> float:
-            idx = max(0, len(series) - 1 - days)
-            base = float(series.iloc[idx])
-            return ((p_ref / base) - 1.0) * 100.0 if base != 0 else 0.0
+# ---------------------------------------------------------------------------
+# 5. المحفظة الحالية (مع حفظ وتحميل)
+# ---------------------------------------------------------------------------
+st.subheader("1. محفظتك الحالية")
 
-        r_1m = pct_lookback(21)
-        r_3m = pct_lookback(63)
-        r_6m = pct_lookback(126)
-        r_12m = pct_lookback(252)
+for t in ALL_TICKERS:
+    st.session_state.setdefault(f"sh_{t}", 0.0)
+st.session_state.setdefault("cash", 266.67)
 
-        if scheme == "weighted_12_4_2_1":
-            comp_mom = (12.0 * r_1m + 4.0 * r_3m + 2.0 * r_6m + 1.0 * r_12m) / 19.0
-        else:
-            comp_mom = (r_1m + r_3m + r_6m + r_12m) / 4.0
+uploaded = st.file_uploader("تحميل ملف محفظة محفوظ سابقاً (CSV)", type="csv")
+if uploaded is not None:
+    file_id = getattr(uploaded, "file_id", None) or f"{uploaded.name}-{uploaded.size}"
+    if st.session_state.get("loaded_file_id") != file_id:
+        try:
+            saved = pd.read_csv(uploaded)
+            saved_map = dict(zip(saved["Item"].astype(str), saved["Value"].astype(float)))
+            for t in ALL_TICKERS:
+                if t in saved_map:
+                    st.session_state[f"sh_{t}"] = float(saved_map[t])
+            if "CASH" in saved_map:
+                st.session_state["cash"] = float(saved_map["CASH"])
+            st.session_state["loaded_file_id"] = file_id
+            st.success("تم تحميل المحفظة.")
+        except Exception:
+            st.error("صيغة الملف غير صحيحة. استخدمي ملفاً محفوظاً من هذه اللوحة.")
 
-        rows.append(
-            {
-                "Ticker": t,
-                "Signal_Price_$": round(p_ref, 2),
-                "1M%": round(r_1m, 2),
-                "3M%": round(r_3m, 2),
-                "6M%": round(r_6m, 2),
-                "12M%": round(r_12m, 2),
-                "CompMom%": round(comp_mom, 2),
-            }
-        )
+cash = st.number_input(
+    "الكاش المتاح للاستثمار ($)",
+    min_value=0.0,
+    step=10.0,
+    format="%.2f",
+    key="cash",
+)
 
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-
-    shy_row = df[df["Ticker"] == BENCHMARK_TICKER]
-    shy_mom = float(shy_row["CompMom%"].iloc[0]) if not shy_row.empty else 0.0
-
-    def status_label(row) -> str:
-        if row["Ticker"] == BENCHMARK_TICKER:
-            return "BENCHMARK"
-        return "PASS" if float(row["CompMom%"]) > shy_mom else "FAIL"
-
-    df["vs_SHY"] = df.apply(status_label, axis=1)
-    df = df.sort_values(by="CompMom%", ascending=False).reset_index(drop=True)
-    return df
-
-
-def main():
-    st.title("Hybrid 70/30 Dashboard")
-
-    state = load_state()
-
-    with st.sidebar:
-        st.header("إعدادات المحفظة والمنهجية")
-
-        mom_label = st.selectbox(
-            "معادلة حساب الزخم (Momentum Formula)",
-            options=[
-                "متوسط بسيط متساوٍ (1M, 3M, 6M, 12M)",
-                "أوزان مائلة للمدى القصير (12×1M + 4×3M + 2×6M + 1×12M)",
-            ],
-            index=1 if state["mom_scheme"] == "weighted_12_4_2_1" else 0,
-        )
-        mom_scheme = (
-            "weighted_12_4_2_1"
-            if "12×1M" in mom_label
-            else "equal_4w"
-        )
-
-        threshold_pct = st.number_input(
-            "عتبة الانحراف للتعديل (% من المحفظة)",
-            min_value=0.0,
-            max_value=50.0,
-            value=float(state["rebalance_threshold_pct"]),
-            step=0.5,
-            help="يتم إصدار أمر شراء/بيع فقط إذا تجاوز فرق القيمة هذه النسبة المئوية من إجمالي قيمة المحفظة.",
-        )
-
-        force_january_mode = st.checkbox(
-            "محاكاة وضع يناير (إعادة موازنة كاملة 70/30)",
-            value=False,
-            help="بشكل تلقائي يتم تفعيل إعادة الموازنة الكاملة للـ 70/30 فقط في شهر يناير، وخارج يناير يتم التدوير داخل جيب الزخم فقط.",
-        )
-
-        st.divider()
-        st.subheader("الكاش والأسهم الفعلية (Actual Shares)")
-        cash_usd = st.number_input(
-            "رصيد الكاش المتاح ($)",
-            min_value=0.0,
-            value=float(state["cash_usd"]),
-            step=1.0,
-            format="%.2f",
-        )
-
-        actual_shares = {}
-        for t in ALL_TICKERS:
-            actual_shares[t] = st.number_input(
-                f"{t} (Actual_Sh)",
+shares = {}
+cols = st.columns(2)
+for i, t in enumerate(ALL_TICKERS):
+    with cols[i % 2]:
+        shares[t] = float(
+            st.number_input(
+                f"أسهم {t} الحالية",
                 min_value=0.0,
-                value=float(state["actual_shares"].get(t, 0.0)),
                 step=0.01,
                 format="%.4f",
                 key=f"sh_{t}",
             )
-
-        if st.button("حفظ الحالة (الكاش والأسهم)", type="primary"):
-            new_state = {
-                "cash_usd": float(cash_usd),
-                "actual_shares": {k: float(v) for k, v in actual_shares.items()},
-                "mom_scheme": mom_scheme,
-                "rebalance_threshold_pct": float(threshold_pct),
-            }
-            save_state(new_state)
-            st.success("تم حفظ الكاش والأسهم الفعلية في ملف portfolio_state.json.")
-
-    close_df = fetch_daily_close(ALL_TICKERS, period="2y")
-    if close_df.empty:
-        st.error("تعذر جلب بيانات الأسعار حالياً من yfinance. حاول تحديث الصفحة أو طابق الأسعار مع الوسيط.")
-        return
-
-    # 2. قاعدة آخر شهر مكتمل للإشارة + السعر الحالي للتنفيذ
-    today_ts = pd.Timestamp.today()
-    month_start = today_ts.to_period("M").start_time
-    signal_df = close_df[close_df.index < month_start].copy()
-    if signal_df.empty:
-        st.warning("لا توجد بيانات شهر سابق مكتمل كافية لحساب إشارة آخر شهر.")
-        return
-
-    signal_as_of = signal_df.index[-1]
-    exec_as_of = close_df.index[-1]
-    current_prices = close_df.iloc[-1].ffill()
-
-    # 4. حساب إجمالي المحفظة من الأسهم الفعلية × السعر الحالي + الكاش
-    holdings_value = {}
-    for t in ALL_TICKERS:
-        px = float(current_prices.get(t, np.nan))
-        sh = float(actual_shares.get(t, 0.0))
-        holdings_value[t] = (sh * px) if np.isfinite(px) else 0.0
-
-    total_portfolio_usd = float(sum(holdings_value.values()) + float(cash_usd))
-    is_january = (today_ts.month == 1) or force_january_mode
-
-    # حساب جدول الزخم بناءً على إغلاق آخر شهر مكتمل فقط
-    mom_df = compute_momentum_table(signal_df, mom_scheme)
-    if mom_df.empty:
-        st.warning("البيانات التاريخية غير كافية لحساب نافذة 12 شهراً.")
-        return
-
-    passing_mom = mom_df[
-        (mom_df["Ticker"] != BENCHMARK_TICKER) & (mom_df["vs_SHY"] == "PASS")
-    ]["Ticker"].tolist()
-    top_two_mom = passing_mom[:2]
-
-    # 3. منطق 70/30: في يناير موازنة كاملة؛ خارج يناير تدوير داخل جيب الزخم فقط
-    current_mom_bucket_usd = sum(holdings_value.get(t, 0.0) for t in MOM_TICKERS)
-    current_qv_bucket_usd = sum(holdings_value.get(t, 0.0) for t in QV_TICKERS)
-
-    target_dollars = {t: 0.0 for t in ALL_TICKERS}
-
-    if is_january:
-        mom_pool_target = 0.70 * total_portfolio_usd
-        for t in QV_TICKERS:
-            target_dollars[t] = 0.15 * total_portfolio_usd
-        if top_two_mom:
-            per_mom = mom_pool_target / len(top_two_mom)
-            for t in top_two_mom:
-                target_dollars[t] = per_mom
-    else:
-        # خارج يناير: لا نعدل أوزان QUAL وVLUE بناءً على الإجمالي؛ نبقي جيب الزخم على قيمته الفعلية الحالية
-        for t in QV_TICKERS:
-            target_dollars[t] = holdings_value.get(t, 0.0)
-        if top_two_mom and current_mom_bucket_usd > 0:
-            per_mom = current_mom_bucket_usd / len(top_two_mom)
-            for t in top_two_mom:
-                target_dollars[t] = per_mom
-
-    # بناء جدول الأوامر للصفوف التي لها وزن مستهدف أو رصيد فعلي أو فرق يتجاوز العتبة
-    threshold_usd = (float(threshold_pct) / 100.0) * total_portfolio_usd
-    order_rows = []
-
-    for t in ALL_TICKERS:
-        px = float(current_prices.get(t, np.nan))
-        if not np.isfinite(px) or px <= 0:
-            continue
-        act_sh = float(actual_shares.get(t, 0.0))
-        cur_val = act_sh * px
-        tgt_val = float(target_dollars.get(t, 0.0))
-        diff_val = tgt_val - cur_val
-        sugg_sh = tgt_val / px
-        diff_sh = sugg_sh - act_sh
-
-        has_position_or_target = (act_sh > 0) or (tgt_val > 0)
-        if not has_position_or_target:
-            continue
-
-        if abs(diff_val) <= threshold_usd and not (act_sh > 0 and tgt_val == 0):
-            action = "HOLD"
-            display_diff_sh = 0.0
-        elif diff_sh > 0:
-            action = f"BUY +{diff_sh:.2f}"
-            display_diff_sh = diff_sh
-        elif diff_sh < 0:
-            action = f"SELL {diff_sh:.2f}"
-            display_diff_sh = diff_sh
-        else:
-            action = "HOLD"
-            display_diff_sh = 0.0
-
-        bucket_label = (
-            "Momentum (70%)" if t in MOM_TICKERS else (
-                "Value/Quality (30%)" if t in QV_TICKERS else "Benchmark"
-            )
-        )
-        weight_pct = (
-            (tgt_val / total_portfolio_usd * 100.0) if total_portfolio_usd > 0 else 0.0
         )
 
-        order_rows.append(
-            {
-                "Ticker": t,
-                "Bucket": bucket_label,
-                "Weight%": round(weight_pct, 1),
-                "Target_$": round(tgt_val, 2),
-                "Current_Val_$": round(cur_val, 2),
-                "Exec_Price_$": round(px, 2),
-                "Suggested_Sh": round(sugg_sh, 4),
-                "Actual_Sh": round(act_sh, 4),
-                "Diff_Sh": round(display_diff_sh, 4),
-                "Action": action,
-            }
-        )
+save_df = pd.DataFrame(
+    {"Item": ALL_TICKERS + ["CASH"], "Value": [shares[t] for t in ALL_TICKERS] + [cash]}
+)
+st.download_button(
+    "💾 حفظ المحفظة كملف CSV",
+    save_df.to_csv(index=False).encode("utf-8"),
+    file_name=f"portfolio_{ny_now:%Y-%m-%d}.csv",
+    mime="text/csv",
+)
 
-    orders_df = pd.DataFrame(order_rows)
+value = {t: shares[t] * float(p_now[t]) for t in ALL_TICKERS}
+holdings_value = sum(value.values())
+total = holdings_value + cash
 
-    c1, c2, c3, c4 = st.columns(4)
-    c1.metric("إجمالي المحفظة ($)", f"{total_portfolio_usd:,.2f}")
-    c2.metric("الكاش المتاح ($)", f"{float(cash_usd):,.2f}")
-    c3.metric("تاريخ إشارة آخر شهر مكتمل", signal_as_of.strftime("%Y-%m-%d"))
-    c4.metric(
-        "وضع الموازنة الحالي",
-        "يناير (موازنة كاملة 70/30)" if is_january else "خارج يناير (تدوير الزخم فقط)",
+if total <= 0:
+    st.info("أدخلي الكاش أو عدد الأسهم اللي تملكينها عشان تطلع أوامر التنفيذ.")
+    st.stop()
+
+mom_value = sum(value[t] for t in MOM_TICKERS)
+qv_value = sum(value[t] for t in QV)
+
+c1, c2, c3 = st.columns(3)
+c1.metric("قيمة المحفظة + الكاش", f"${total:,.2f}")
+c2.metric("جيب الزخم الآن", f"{mom_value / total * 100:.1f}%")
+c3.metric("جيب الجودة والقيمة الآن", f"{qv_value / total * 100:.1f}%")
+
+# ---------------------------------------------------------------------------
+# 6. وضع التنفيذ: موازنة كاملة (يناير أو بداية جديدة) أو تدوير شهري
+# ---------------------------------------------------------------------------
+auto_full = (ny_now.month == 1) or (holdings_value == 0)
+full_rebalance = st.checkbox(
+    "إعادة موازنة كاملة 70/30",
+    value=auto_full,
+    help="تتفعّل تلقائياً في يناير أو إذا ما عندك أسهم (بداية جديدة). في باقي الأشهر يُدوَّر جيب الزخم فقط.",
+)
+
+if full_rebalance:
+    st.info("وضع الموازنة الكاملة: يرجّع الجيبين إلى 70% و30% من إجمالي المحفظة.")
+    mom_budget = MOM_SHARE * total
+    target_usd = {t: QV_EACH * total for t in QV}
+else:
+    st.info(
+        "وضع الشهر العادي: يُدوَّر جيب الزخم داخل قيمته الحالية فقط، وجيب الجودة والقيمة ما يُباع منه شي. "
+        "الكاش الجديد يتوزع 70% للزخم و15% لكل من QUAL وVLUE."
     )
-    st.caption(
-        f"تاريخ أحدث سعر للتنفيذ في البيانات: {exec_as_of.strftime('%Y-%m-%d %H:%M')} | "
-        f"قيمة جيب الزخم الحالية: {current_mom_bucket_usd:,.2f}$ | "
-        f"قيمة الجودة والقيمة الحالية: {current_qv_bucket_usd:,.2f}$ | "
-        f"عتبة التعديل: {threshold_pct:.1f}% (~{threshold_usd:,.2f}$)"
+    mom_budget = mom_value + MOM_SHARE * cash
+    target_usd = {t: value[t] + QV_EACH * cash for t in QV}
+
+for t in MOM_TICKERS:
+    target_usd[t] = mom_budget * mom_weights[t]
+
+# ---------------------------------------------------------------------------
+# 7. أوامر التنفيذ
+# ---------------------------------------------------------------------------
+min_trade_usd = threshold_pct / 100.0 * total
+exec_rows = []
+for t in ALL_TICKERS:
+    held = shares[t]
+    tgt = target_usd[t]
+    if tgt <= 0 and held <= 0:
+        continue
+
+    price = float(p_now[t])
+    tgt_sh = tgt / price
+    if not fractional:
+        tgt_sh = float(np.floor(tgt_sh))
+    diff_sh = tgt_sh - held
+    diff_usd = diff_sh * price
+
+    if tgt_sh <= 0 and held > 0:
+        action = f"SELL ALL {held:.4f}"   # خروج كامل من أصل لم يعد مختاراً، مهما كان صغيراً
+    elif abs(diff_usd) < min_trade_usd or abs(diff_sh) < 1e-9:
+        action = "HOLD"
+        diff_sh, diff_usd = 0.0, 0.0
+    elif diff_sh > 0:
+        action = f"BUY +{diff_sh:.4f}"
+    else:
+        action = f"SELL {diff_sh:.4f}"
+
+    exec_rows.append(
+        {
+            "Ticker": t,
+            "Bucket": "Quality/Value (30%)" if t in QV else "Momentum (70%)",
+            "Target_$": tgt,
+            "Price_$": price,
+            "Target_Sh": tgt_sh,
+            "Actual_Sh": held,
+            "Diff_Sh": diff_sh,
+            "Trade_$": diff_usd,
+            "Action": action,
+        }
     )
 
-    st.subheader("أوامر التنفيذ (حسب السعر الحالي وقاعدة الشهر)")
-    if orders_df.empty:
-        st.info("أدخل رصيد الكاش أو الأسهم الفعلية من القائمة الجانبية لعرض الأوامر المستهدفة.")
-    else:
-        st.dataframe(orders_df, use_container_width=True, hide_index=True)
-
-    with st.expander("عرض تفاصيل ترتيب الزخم (Momentum Ranking — بناءً على إغلاق آخر شهر مكتمل)", expanded=True):
-        st.dataframe(mom_df, use_container_width=True, hide_index=True)
+exec_df = pd.DataFrame(exec_rows)
 
 
-if __name__ == "__main__":
-    main()
+def style_action(val):
+    s = str(val)
+    if s.startswith("BUY"):
+        return "background-color: #d4edda; color: #155724; font-weight: bold;"
+    if s.startswith("SELL"):
+        return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+    return "background-color: #e2e8f0; color: #2d3748; font-weight: bold;"
+
+
+def style_status(val):
+    if val == "PASS":
+        return "background-color: #d4edda; color: #155724; font-weight: bold;"
+    if val == "FAIL":
+        return "background-color: #f8d7da; color: #721c24; font-weight: bold;"
+    if val == "BENCHMARK":
+        return "background-color: #ebf8ff; color: #2b6cb0; font-weight: bold;"
+    return ""
+
+
+st.subheader("2. أوامر التنفيذ")
+st.caption(f"الفروقات الأقل من ${min_trade_usd:,.2f} تُتجاهل (HOLD). نفّذي أوامر البيع أولاً ثم الشراء.")
+
+styled_exec = exec_df.style.map(style_action, subset=["Action"]).format(
+    {
+        "Target_$": "{:.2f}",
+        "Price_$": "{:.2f}",
+        "Target_Sh": "{:.4f}",
+        "Actual_Sh": "{:.4f}",
+        "Diff_Sh": "{:+.4f}",
+        "Trade_$": "{:+.2f}",
+    }
+)
+show_df(styled_exec)
+
+# ملخص الكاش والعمولات
+n_trades = int((exec_df["Action"] != "HOLD").sum())
+cash_after = cash - float(exec_df["Trade_$"].sum())
+fees = n_trades * commission
+
+m1, m2, m3 = st.columns(3)
+m1.metric("عدد الأوامر", n_trades)
+m2.metric("الكاش المتبقي (تقريبي)", f"${cash_after:,.2f}")
+m3.metric("العمولات المتوقعة", f"${fees:,.2f}", f"{fees / total * 100:.2f}% من المحفظة", delta_color="off")
+
+if cash_after < -0.01:
+    st.warning(
+        "أوامر الشراء تحتاج كاش أكثر من المتاح (بسبب أوامر بيع صغيرة تم تجاهلها). "
+        "قلّلي كمية آخر أمر شراء بقيمة العجز."
+    )
+if commission > 0 and fees / total > 0.01:
+    st.warning("العمولات هذا الشهر تتجاوز 1% من المحفظة، وهذا يأكل جزءاً كبيراً من ميزة الزخم.")
+if not fractional and (exec_df["Target_Sh"] == 0).any() and (exec_df["Target_$"] > 0).any():
+    st.warning("بعض الأهداف أقل من سعر سهم واحد، فصارت 0 سهم. رأس المال لا يكفي لتطبيق النظام بأسهم كاملة.")
+
+with st.expander("تفاصيل ترتيب الزخم (على تاريخ الإشارة)"):
+    st.caption("الطريقة: " + method)
+    styled_mom = mom_df.style.map(style_status, subset=["vs_SHY"]).format(
+        {
+            "Signal_Price$": "{:.2f}",
+            "1M%": "{:.2f}",
+            "3M%": "{:.2f}",
+            "6M%": "{:.2f}",
+            "12M%": "{:.2f}",
+            "Score%": "{:.2f}",
+            "Weight_in_Mom%": "{:.0f}",
+        }
+    )
+    show_df(styled_mom)
+
+# ---------------------------------------------------------------------------
+# 8. دليل الجيوب وقواعد المراجعة
+# ---------------------------------------------------------------------------
+st.divider()
+st.subheader("📌 دليل الجيوب وقواعد المراجعة")
+
+st.markdown(
+    """
+    <div class="guide-card">
+        <strong>جيب الزخم (70% — SPY / EFA / GLD / TLT مقابل SHY):</strong><br>
+        الإشارة تُحسب دائماً على <strong>إغلاق آخر يوم تداول من الشهر المنتهي</strong>، مهما كان يوم فتح اللوحة.
+        نفّذي في أول يوم تداول من الشهر الجديد. أفضل أصلين يأخذ كل واحد نصف الجيب، وأي أصل زخمه أقل من SHY يُستبدل بـ SHY.
+    </div>
+    <div class="guide-card guide-card-qv">
+        <strong>جيب الجودة والقيمة (30% — QUAL وVLUE):</strong><br>
+        لا يُباع منه شي خلال السنة، ويُضاف له فقط 30% من أي كاش جديد.
+        إعادة موازنة الجيبين إلى 70% و30% تتم <strong>مرة واحدة في يناير</strong> (الوضع يتفعّل تلقائياً).
+    </div>
+    <div class="guide-card guide-card-rule">
+        <strong>قاعدة الانضباط:</strong><br>
+        تجاهلي أخبار وضجيج وسط الشهر؛ اللوحة تعرض نفس الإشارة طوال الشهر، ولا تتغير إلا بإغلاق الشهر التالي.
+        احفظي ملف المحفظة بعد كل تنفيذ عشان ما تعيدين الإدخال.
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
