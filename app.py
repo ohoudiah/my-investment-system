@@ -222,27 +222,44 @@ if uploaded is not None:
         except Exception:
             st.error("صيغة الملف غير صحيحة. استخدمي ملفاً محفوظاً من هذه اللوحة.")
 
+st.caption(
+    "اكتبي المبلغ اللي تبين تستثمرينه في خانة الكاش، وجنب كل صندوق يطلع لك كم سهم تشترين أو تبيعين. "
+    "بعد ما تنفذين: اكتبي عدد الأسهم اللي صارت عندك، وغيّري الكاش للمبلغ المتبقي فقط (أو صفر)، "
+    "عشان المبلغ ما ينحسب مرتين."
+)
+
 cash = st.number_input(
-    "الكاش المتاح للاستثمار ($)",
+    "المبلغ اللي تبين تستثمرينه / الكاش المتاح ($)",
     min_value=0.0,
     step=10.0,
     format="%.2f",
     key="cash",
 )
 
+
+def make_row():
+    """صف من عمودين: خانة الإدخال على اليمين والمقترح جنبها."""
+    try:
+        return st.columns([3, 2], vertical_alignment="bottom")
+    except TypeError:  # إصدارات Streamlit القديمة
+        return st.columns([3, 2])
+
+
 shares = {}
-cols = st.columns(2)
-for i, t in enumerate(ALL_TICKERS):
-    with cols[i % 2]:
+suggest_slots = {}
+for t in ALL_TICKERS:
+    c_in, c_sug = make_row()
+    with c_in:
         shares[t] = float(
             st.number_input(
-                f"أسهم {t} الحالية",
+                f"أسهم {t} اللي عندك الآن",
                 min_value=0.0,
                 step=0.01,
                 format="%.4f",
                 key=f"sh_{t}",
             )
         )
+    suggest_slots[t] = c_sug.empty()
 
 save_df = pd.DataFrame(
     {"Item": ALL_TICKERS + ["CASH"], "Value": [shares[t] for t in ALL_TICKERS] + [cash]}
@@ -338,6 +355,22 @@ for t in ALL_TICKERS:
     )
 
 exec_df = pd.DataFrame(exec_rows)
+
+# تعبئة المقترح جنب كل خانة إدخال
+row_by_ticker = {r["Ticker"]: r for r in exec_rows}
+for t in ALL_TICKERS:
+    r = row_by_ticker.get(t)
+    if r is None:
+        suggest_slots[t].caption("المقترح: 0 — غير مختار هذا الشهر")
+        continue
+    act = r["Action"]
+    if act.startswith("BUY"):
+        line = f"🟢 اشتري {r['Diff_Sh']:.4f} سهم (≈ ${r['Trade_$']:,.2f})"
+    elif act.startswith("SELL"):
+        line = f"🔴 بيعي {abs(r['Diff_Sh']):.4f} سهم (≈ ${abs(r['Trade_$']):,.2f})"
+    else:
+        line = "⚪ لا شيء (HOLD)"
+    suggest_slots[t].markdown(f"المقترح: **{r['Target_Sh']:.4f}** سهم  \n{line}")
 
 
 def style_action(val):
