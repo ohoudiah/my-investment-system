@@ -180,8 +180,8 @@ for t in tickers:
     else:
         status = "⚪ RSI مرتفع"
     rows.append(
-        {"الرمز": t, "الإغلاق": c, "RSI(2)": r2, "مقابل متوسط 200 %": (c / s200 - 1) * 100,
-         "متوسط 5": s5, "الحالة": status, "_buy": buy}
+        {"الرمز": t, "الحالة": status, "RSI(2)": r2, "مقابل متوسط 200 %": (c / s200 - 1) * 100,
+         "الإغلاق": c, "متوسط 5": s5, "_buy": buy}
     )
 scan = pd.DataFrame(rows)
 buys = scan[scan["_buy"]].sort_values("RSI(2)")
