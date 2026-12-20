@@ -58,7 +58,7 @@ def show_df(data):
 
 
 # ---------------------------------------------------------------------------
-# 1. سحب البيانات
+# 1. سحب البيانات (مع ffill ومعالجة آمنة للأعمدة)
 # ---------------------------------------------------------------------------
 @st.cache_data(ttl=3600)
 def fetch_data(tickers):
@@ -73,11 +73,21 @@ def fetch_data(tickers):
     )
     close_dict = {}
     for t in tickers:
-        s = raw[t]["Close"].dropna().copy()
+        if isinstance(raw.columns, pd.MultiIndex):
+            if t in raw.columns.get_level_values(0):
+                s = raw[t]["Close"].copy()
+            elif "Close" in raw.columns.get_level_values(0) and t in raw["Close"].columns:
+                s = raw["Close"][t].copy()
+            else:
+                continue
+        else:
+            s = raw["Close"].copy()
+
         if s.index.tz is not None:
             s.index = s.index.tz_localize(None)
         close_dict[t] = s
-    return pd.DataFrame(close_dict).dropna().sort_index()
+
+    return pd.DataFrame(close_dict).sort_index().ffill().dropna()
 
 
 try:
@@ -86,8 +96,8 @@ except Exception as e:
     st.error(f"تعذّر سحب البيانات من Yahoo Finance: {e}")
     st.stop()
 
-if close_df.empty:
-    st.error("البيانات فارغة. جرّبي لاحقاً.")
+if close_df.empty or len(close_df.columns) < len(ALL_TICKERS):
+    st.error("البيانات فارغة أو ناقصة لأحد الصناديق. جرّبي لاحقاً.")
     st.stop()
 
 # ---------------------------------------------------------------------------
@@ -121,11 +131,12 @@ with st.sidebar:
     st.header("⚙️ الإعدادات")
     method = st.radio(
         "طريقة حساب الزخم",
-        ["متوسط بسيط (الأصلي)", "متوسط سنوي موزون (13612W)"],
+        ["متوسط بسيط (الأصلي)", "متوسط موزون (13612W)"],
+        index=1,
         help=(
             "المتوسط البسيط: عائد 12 شهر يسيطر لأن رقمه أكبر.\n\n"
-            "الموزون: (12×شهر + 4×3 أشهر + 2×6 أشهر + 1×سنة) ÷ 4، "
-            "يحوّل كل فترة لعائد سنوي فتتساوى في التأثير، ويعطي المدى القصير وزناً أكبر."
+            "الموزون (13612W): (12×شهر + 4×3 أشهر + 2×6 أشهر + 1×سنة) ÷ 19، "
+            "يعطي الفترات الأقرب وزناً أكبر ويكون أسرع في الاستجابة وقت الأزمات."
         ),
     )
     fractional = st.checkbox("الوسيط يدعم الأسهم الكسرية", value=True)
@@ -145,7 +156,7 @@ with st.sidebar:
         format="%.2f",
     )
 
-weighted = method.startswith("متوسط سنوي")
+weighted = "13612W" in method
 
 # ---------------------------------------------------------------------------
 # 4. حساب الزخم على تاريخ الإشارة
@@ -156,7 +167,7 @@ for t in MOM_TICKERS:
     s = signal_df[t]
     r = {k: float(s.iloc[-1] / s.iloc[-1 - lb] - 1.0) for k, lb in LOOKBACKS.items()}
     if weighted:
-        score = (12 * r["1M"] + 4 * r["3M"] + 2 * r["6M"] + 1 * r["12M"]) / 4.0
+        score = (12 * r["1M"] + 4 * r["3M"] + 2 * r["6M"] + 1 * r["12M"]) / 19.0
     else:
         score = float(np.mean(list(r.values())))
     scores[t] = score
@@ -222,44 +233,27 @@ if uploaded is not None:
         except Exception:
             st.error("صيغة الملف غير صحيحة. استخدمي ملفاً محفوظاً من هذه اللوحة.")
 
-st.caption(
-    "اكتبي المبلغ اللي تبين تستثمرينه في خانة الكاش، وجنب كل صندوق يطلع لك كم سهم تشترين أو تبيعين. "
-    "بعد ما تنفذين: اكتبي عدد الأسهم اللي صارت عندك، وغيّري الكاش للمبلغ المتبقي فقط (أو صفر)، "
-    "عشان المبلغ ما ينحسب مرتين."
-)
-
 cash = st.number_input(
-    "المبلغ اللي تبين تستثمرينه / الكاش المتاح ($)",
+    "الكاش المتاح للاستثمار ($)",
     min_value=0.0,
     step=10.0,
     format="%.2f",
     key="cash",
 )
 
-
-def make_row():
-    """صف من عمودين: خانة الإدخال على اليمين والمقترح جنبها."""
-    try:
-        return st.columns([3, 2], vertical_alignment="bottom")
-    except TypeError:  # إصدارات Streamlit القديمة
-        return st.columns([3, 2])
-
-
 shares = {}
-suggest_slots = {}
-for t in ALL_TICKERS:
-    c_in, c_sug = make_row()
-    with c_in:
+cols = st.columns(2)
+for i, t in enumerate(ALL_TICKERS):
+    with cols[i % 2]:
         shares[t] = float(
             st.number_input(
-                f"أسهم {t} اللي عندك الآن",
+                f"أسهم {t} الحالية",
                 min_value=0.0,
                 step=0.01,
                 format="%.4f",
                 key=f"sh_{t}",
             )
         )
-    suggest_slots[t] = c_sug.empty()
 
 save_df = pd.DataFrame(
     {"Item": ALL_TICKERS + ["CASH"], "Value": [shares[t] for t in ALL_TICKERS] + [cash]}
@@ -356,22 +350,6 @@ for t in ALL_TICKERS:
 
 exec_df = pd.DataFrame(exec_rows)
 
-# تعبئة المقترح جنب كل خانة إدخال
-row_by_ticker = {r["Ticker"]: r for r in exec_rows}
-for t in ALL_TICKERS:
-    r = row_by_ticker.get(t)
-    if r is None:
-        suggest_slots[t].caption("المقترح: 0 — غير مختار هذا الشهر")
-        continue
-    act = r["Action"]
-    if act.startswith("BUY"):
-        line = f"🟢 اشتري {r['Diff_Sh']:.4f} سهم (≈ ${r['Trade_$']:,.2f})"
-    elif act.startswith("SELL"):
-        line = f"🔴 بيعي {abs(r['Diff_Sh']):.4f} سهم (≈ ${abs(r['Trade_$']):,.2f})"
-    else:
-        line = "⚪ لا شيء (HOLD)"
-    suggest_slots[t].markdown(f"المقترح: **{r['Target_Sh']:.4f}** سهم  \n{line}")
-
 
 def style_action(val):
     s = str(val)
@@ -398,73 +376,3 @@ st.caption(f"الفروقات الأقل من ${min_trade_usd:,.2f} تُتجاه
 styled_exec = exec_df.style.map(style_action, subset=["Action"]).format(
     {
         "Target_$": "{:.2f}",
-        "Price_$": "{:.2f}",
-        "Target_Sh": "{:.4f}",
-        "Actual_Sh": "{:.4f}",
-        "Diff_Sh": "{:+.4f}",
-        "Trade_$": "{:+.2f}",
-    }
-)
-show_df(styled_exec)
-
-# ملخص الكاش والعمولات
-n_trades = int((exec_df["Action"] != "HOLD").sum())
-cash_after = cash - float(exec_df["Trade_$"].sum())
-fees = n_trades * commission
-
-m1, m2, m3 = st.columns(3)
-m1.metric("عدد الأوامر", n_trades)
-m2.metric("الكاش المتبقي (تقريبي)", f"${cash_after:,.2f}")
-m3.metric("العمولات المتوقعة", f"${fees:,.2f}", f"{fees / total * 100:.2f}% من المحفظة", delta_color="off")
-
-if cash_after < -0.01:
-    st.warning(
-        "أوامر الشراء تحتاج كاش أكثر من المتاح (بسبب أوامر بيع صغيرة تم تجاهلها). "
-        "قلّلي كمية آخر أمر شراء بقيمة العجز."
-    )
-if commission > 0 and fees / total > 0.01:
-    st.warning("العمولات هذا الشهر تتجاوز 1% من المحفظة، وهذا يأكل جزءاً كبيراً من ميزة الزخم.")
-if not fractional and (exec_df["Target_Sh"] == 0).any() and (exec_df["Target_$"] > 0).any():
-    st.warning("بعض الأهداف أقل من سعر سهم واحد، فصارت 0 سهم. رأس المال لا يكفي لتطبيق النظام بأسهم كاملة.")
-
-with st.expander("تفاصيل ترتيب الزخم (على تاريخ الإشارة)"):
-    st.caption("الطريقة: " + method)
-    styled_mom = mom_df.style.map(style_status, subset=["vs_SHY"]).format(
-        {
-            "Signal_Price$": "{:.2f}",
-            "1M%": "{:.2f}",
-            "3M%": "{:.2f}",
-            "6M%": "{:.2f}",
-            "12M%": "{:.2f}",
-            "Score%": "{:.2f}",
-            "Weight_in_Mom%": "{:.0f}",
-        }
-    )
-    show_df(styled_mom)
-
-# ---------------------------------------------------------------------------
-# 8. دليل الجيوب وقواعد المراجعة
-# ---------------------------------------------------------------------------
-st.divider()
-st.subheader("📌 دليل الجيوب وقواعد المراجعة")
-
-st.markdown(
-    """
-    <div class="guide-card">
-        <strong>جيب الزخم (70% — SPY / EFA / GLD / TLT مقابل SHY):</strong><br>
-        الإشارة تُحسب دائماً على <strong>إغلاق آخر يوم تداول من الشهر المنتهي</strong>، مهما كان يوم فتح اللوحة.
-        نفّذي في أول يوم تداول من الشهر الجديد. أفضل أصلين يأخذ كل واحد نصف الجيب، وأي أصل زخمه أقل من SHY يُستبدل بـ SHY.
-    </div>
-    <div class="guide-card guide-card-qv">
-        <strong>جيب الجودة والقيمة (30% — QUAL وVLUE):</strong><br>
-        لا يُباع منه شي خلال السنة، ويُضاف له فقط 30% من أي كاش جديد.
-        إعادة موازنة الجيبين إلى 70% و30% تتم <strong>مرة واحدة في يناير</strong> (الوضع يتفعّل تلقائياً).
-    </div>
-    <div class="guide-card guide-card-rule">
-        <strong>قاعدة الانضباط:</strong><br>
-        تجاهلي أخبار وضجيج وسط الشهر؛ اللوحة تعرض نفس الإشارة طوال الشهر، ولا تتغير إلا بإغلاق الشهر التالي.
-        احفظي ملف المحفظة بعد كل تنفيذ عشان ما تعيدين الإدخال.
-    </div>
-    """,
-    unsafe_allow_html=True,
-)
