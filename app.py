@@ -83,7 +83,7 @@ def fetch_data(tickers):
         else:
             s = raw["Close"].copy()
 
-        if s.index.tz is not None:
+        if getattr(s.index, "tz", None) is not None:
             s.index = s.index.tz_localize(None)
         close_dict[t] = s
 
@@ -376,3 +376,73 @@ st.caption(f"الفروقات الأقل من ${min_trade_usd:,.2f} تُتجاه
 styled_exec = exec_df.style.map(style_action, subset=["Action"]).format(
     {
         "Target_$": "{:.2f}",
+        "Price_$": "{:.2f}",
+        "Target_Sh": "{:.4f}",
+        "Actual_Sh": "{:.4f}",
+        "Diff_Sh": "{:+.4f}",
+        "Trade_$": "{:+.2f}",
+    }
+)
+show_df(styled_exec)
+
+# ملخص الكاش والعمولات
+n_trades = int((exec_df["Action"] != "HOLD").sum())
+cash_after = cash - float(exec_df["Trade_$"].sum())
+fees = n_trades * commission
+
+m1, m2, m3 = st.columns(3)
+m1.metric("عدد الأوامر", n_trades)
+m2.metric("الكاش المتبقي (تقريبي)", f"${cash_after:,.2f}")
+m3.metric("العمولات المتوقعة", f"${fees:,.2f}", f"{fees / total * 100:.2f}% من المحفظة", delta_color="off")
+
+if cash_after < -0.01:
+    st.warning(
+        "أوامر الشراء تحتاج كاش أكثر من المتاح (بسبب أوامر بيع صغيرة تم تجاهلها). "
+        "قلّلي كمية آخر أمر شراء بقيمة العجز."
+    )
+if commission > 0 and fees / total > 0.01:
+    st.warning("العمولات هذا الشهر تتجاوز 1% من المحفظة، وهذا يأكل جزءاً كبيراً من ميزة الزخم.")
+if not fractional and (exec_df["Target_Sh"] == 0).any() and (exec_df["Target_$"] > 0).any():
+    st.warning("بعض الأهداف أقل من سعر سهم واحد، فصارت 0 سهم. رأس المال لا يكفي لتطبيق النظام بأسهم كاملة.")
+
+with st.expander("تفاصيل ترتيب الزخم (على تاريخ الإشارة)"):
+    st.caption("الطريقة: " + method)
+    styled_mom = mom_df.style.map(style_status, subset=["vs_SHY"]).format(
+        {
+            "Signal_Price$": "{:.2f}",
+            "1M%": "{:.2f}",
+            "3M%": "{:.2f}",
+            "6M%": "{:.2f}",
+            "12M%": "{:.2f}",
+            "Score%": "{:.2f}",
+            "Weight_in_Mom%": "{:.0f}",
+        }
+    )
+    show_df(styled_mom)
+
+# ---------------------------------------------------------------------------
+# 8. دليل الجيوب وقواعد المراجعة
+# ---------------------------------------------------------------------------
+st.divider()
+st.subheader("📌 دليل الجيوب وقواعد المراجعة")
+
+st.markdown(
+    """
+    <div class="guide-card">
+        <strong>جيب الزخم (70% — SPY / EFA / GLD / TLT مقابل SHY):</strong><br>
+        الإشارة تُحسب دائماً على <strong>إغلاق آخر يوم تداول من الشهر المنتهي</strong>، مهما كان يوم فتح اللوحة.
+        نفّذي في أول يوم تداول من الشهر الجديد. أفضل أصلين يأخذ كل واحد نصف الجيب، وأي أصل زخمه أقل من SHY يُستبدل بـ SHY.
+    </div>
+    <div class="guide-card guide-card-qv">
+        <strong>جيب الجودة والقيمة (30% — QUAL وVLUE):</strong><br>
+        لا يُباع منه شي خلال السنة، ويُضاف له فقط 30% من أي كاش جديد.
+        إعادة موازنة الجيبين إلى 70% و30% تتم <strong>مرة واحدة في يناير</strong> (الوضع يتفعّل تلقائياً).
+    </div>
+    <div class="guide-card guide-card-rule">
+        <strong>قاعدة الانضباط:</strong><br>
+        تجاهلي أخبار وضجيج وسط الشهر؛ اللوحة تعرض نفس الإشارة طوال الشهر، ولا تتغير إلا بإغلاق الشهر التالي.
+        احفظي ملف المحفظة بعد كل تنفيذ عشان ما تعيدين الإدخال.
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
