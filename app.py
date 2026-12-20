@@ -63,6 +63,29 @@ BRIEFS = {
     ),
 }
 
+# ---------------------------------------------------------------------------
+# إصلاحات الجوال: اتجاه RTL للمحتوى فقط (مو لهيكل الصفحة)، عشان القائمة الجانبية
+# ما تنكسر على الشاشات الصغيرة، وتصغير العناوين على الجوال
+# ---------------------------------------------------------------------------
+st.markdown(
+    """
+    <style>
+    .stApp { direction: ltr !important; }
+    [data-testid="stMain"], [data-testid="stSidebarContent"] { direction: rtl; text-align: right; }
+    .vega-embed { direction: ltr; }
+    @media (max-width: 640px) {
+        h1 { font-size: 1.6rem !important; line-height: 1.4 !important; }
+        h2, h3 { font-size: 1.2rem !important; }
+        [data-testid="stMainBlockContainer"], .block-container {
+            padding-left: 0.8rem !important; padding-right: 0.8rem !important; padding-top: 3rem !important;
+        }
+        [data-testid="stMetricValue"] { font-size: 1.4rem !important; }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 what, when = BRIEFS.get(pg.title, ("", ""))
 if what:
     st.markdown(
